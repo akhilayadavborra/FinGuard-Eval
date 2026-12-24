@@ -1,0 +1,32 @@
+# Python virtual envs & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.coverage
+coverage.xml
+
+# Local SQLite databases (seeded automatically on startup)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite*
+data/*.db*
+data/*.sqlite*
+
+# Environment & secrets
+.env
+.env.*
+
+# Logs & temp files
+*.log
+logs/
+tmp/
+*.tmp
+.DS_Store
+Thumbs.db

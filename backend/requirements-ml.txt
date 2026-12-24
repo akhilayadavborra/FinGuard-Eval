@@ -1,0 +1,4 @@
+# Optional pretrained prompt injection classifier dependencies
+# Install only when enabling ENABLE_INJECTION_CLASSIFIER=true
+transformers>=4.44.0,<5.0.0
+torch>=2.3.0,<3.0.0

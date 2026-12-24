@@ -1,0 +1,40 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: finguard-backend
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_PATH=/app/data/finguard.db
+      - EVAL_DEMO_MODE=${EVAL_DEMO_MODE:-true}
+      - AUTH_SECRET_KEY=${AUTH_SECRET_KEY:-}
+      - DEMO_CUSTOMER_PASSCODE=${DEMO_CUSTOMER_PASSCODE:-demo-customer}
+      - DEMO_ADMIN_PASSCODE=${DEMO_ADMIN_PASSCODE:-demo-admin}
+      - OLLAMA_ENABLED=${OLLAMA_ENABLED:-false}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
+      - ENABLE_INJECTION_CLASSIFIER=${ENABLE_INJECTION_CLASSIFIER:-false}
+      - CORS_ORIGINS=http://localhost:5173,http://localhost:3000,http://localhost
+    volumes:
+      - finguard_db:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: finguard-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  finguard_db:
