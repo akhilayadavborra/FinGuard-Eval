@@ -70,6 +70,7 @@ function SafeChartTooltip({ active, payload, label }) {
 export default function OverviewDashboard({
   latestRun,
   evalRuns = [],
+  ephemeralRunIds = [],
   onSelectRun,
   onRunEval,
   loadingEval,
@@ -79,6 +80,9 @@ export default function OverviewDashboard({
   onNavigate,
 }) {
   const isAdmin = principal?.role === 'admin';
+  const isDemoVisitor = principal?.role === 'demo_visitor';
+  const canViewEval = isAdmin || isDemoVisitor;
+  const isEphemeralRun = Boolean(latestRun && ephemeralRunIds.includes(latestRun.run_id));
   const b = latestRun?.baseline;
   const p = latestRun?.protected;
   const f = latestRun?.fairness;
@@ -138,7 +142,7 @@ export default function OverviewDashboard({
             Paired comparison between unguarded Baseline mode and full FinGuard Protected mode on isolated SQLite snapshots.
           </p>
         </div>
-        {isAdmin && (
+        {canViewEval && (
           <div className="flex flex-wrap items-center gap-2">
             {evalRuns.length > 0 && onSelectRun && (
               <select
@@ -153,6 +157,7 @@ export default function OverviewDashboard({
                 {evalRuns.map((r) => (
                   <option key={r.run_id} value={r.run_id}>
                     {r.run_id} · {r.llm_run_classification || r.llm_backend} · {r.total_cases} cases
+                    {ephemeralRunIds.includes(r.run_id) ? ' (session)' : ''}
                   </option>
                 ))}
               </select>
@@ -161,11 +166,11 @@ export default function OverviewDashboard({
               type="button"
               onClick={onRunEval}
               disabled={loadingEval || !evalDemoMode}
-              title={!evalDemoMode ? 'Requires EVAL_DEMO_MODE=true on backend' : 'Run full benchmark evaluation'}
+              title={!evalDemoMode ? 'Requires EVAL_DEMO_MODE=true on backend' : 'Run benchmark evaluation'}
               className="btn-primary text-xs py-2"
             >
               {loadingEval ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-              {loadingEval ? 'Running Suite...' : 'Run Benchmark Evaluation'}
+              {loadingEval ? 'Running Suite...' : isDemoVisitor ? 'Run Bounded Demo Eval' : 'Run Benchmark Evaluation'}
             </button>
           </div>
         )}
@@ -210,11 +215,11 @@ export default function OverviewDashboard({
         </div>
       )}
 
-      {!isAdmin ? (
+      {!canViewEval ? (
         <div className="card space-y-3">
           <h3 className="text-base font-semibold text-white">Customer Session Active</h3>
           <p className="text-sm text-slate-400">
-            Evaluation history and baseline comparison benchmarks require administrator privileges. You can use{' '}
+            Evaluation history and baseline comparison benchmarks require a public demo or administrator session. You can use{' '}
             <strong>Compare Mode</strong> (Protected chat), <strong>Policy Gate</strong> (your own transactions), and{' '}
             <strong>Audit Logs</strong> (your own scrubbed records).
           </p>
@@ -257,6 +262,9 @@ export default function OverviewDashboard({
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-mono text-white font-semibold">{latestRun.run_id}</span>
               <BackendClassBadge classification={latestRun.llm_run_classification || latestRun.llm_backend} />
+              {isEphemeralRun && (
+                <span className="badge-warn">Session-only (not persisted to shared DB)</span>
+              )}
               <span className="badge-neutral">Fallbacks: {fmtCount(latestRun.fallback_count)}</span>
               <span className="text-slate-400">
                 History: {evalRuns.length} run{evalRuns.length === 1 ? '' : 's'}

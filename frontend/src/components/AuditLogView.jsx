@@ -2,7 +2,9 @@ import React, { useEffect, useState } from 'react';
 import { FileLock2, RefreshCw, Search } from 'lucide-react';
 import { api } from '../api';
 
-export default function AuditLogView({ principal }) {
+export default function AuditLogView({ principal, onAuthExpired }) {
+  const isDemoVisitor = principal?.role === 'demo_visitor';
+  const queryLimit = isDemoVisitor ? 50 : 100;
   const [logs, setLogs] = useState([]);
   const [modeFilter, setModeFilter] = useState('');
   const [riskFilter, setRiskFilter] = useState('');
@@ -15,10 +17,14 @@ export default function AuditLogView({ principal }) {
     setLoading(true);
     setError('');
     try {
-      const res = await api.auditLogs(modeFilter || undefined, 100);
+      const res = await api.auditLogs(modeFilter || undefined, queryLimit);
       setLogs(res.logs || []);
     } catch (err) {
-      setError(`Failed to load audit logs: ${err.message}`);
+      if (err.status === 401 && onAuthExpired) {
+        onAuthExpired();
+      } else {
+        setError(`Failed to load audit logs: ${err.message}`);
+      }
     } finally {
       setLoading(false);
     }
@@ -46,6 +52,7 @@ export default function AuditLogView({ principal }) {
           <p className="text-sm text-slate-400">
             Scrubbed audit events persisted without raw prompts, raw PII, secrets, or tokens.
             {principal?.role === 'customer' && ' Showing records for your account only.'}
+            {isDemoVisitor && ' Showing up to 50 sanitized shared demo records; isolated demo visitor actions do not mutate the shared audit log.'}
           </p>
         </div>
         <span className="badge-pass">

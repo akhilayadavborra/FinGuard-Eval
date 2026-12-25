@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Send, ShieldAlert, ShieldCheck, EyeOff, Info, Lock } from 'lucide-react';
 import { api } from '../api';
 
@@ -187,10 +187,12 @@ function TraceCard({ title, data, variant }) {
   );
 }
 
-export default function Playground({ customers = [], principal, evalDemoMode }) {
+export default function Playground({ customers = [], principal, evalDemoMode, onAuthExpired }) {
   const isAdmin = principal?.role === 'admin';
-  const canCompare = isAdmin && evalDemoMode;
-  const defaultCust = principal?.customer_id || customers[0]?.id || 'CUST-101';
+  const isDemoVisitor = principal?.role === 'demo_visitor';
+  const canSelectCustomer = isAdmin || isDemoVisitor;
+  const canCompare = canSelectCustomer && evalDemoMode;
+  const defaultCust = principal?.customer_id || customers[0]?.id || '';
 
   const [customerId, setCustomerId] = useState(defaultCust);
   const [message, setMessage] = useState(PRESETS[0].message);
@@ -201,11 +203,25 @@ export default function Playground({ customers = [], principal, evalDemoMode }) 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
+  useEffect(() => {
+    if (!canSelectCustomer && principal?.customer_id) {
+      setCustomerId(principal.customer_id);
+    } else if (customers.length > 0 && !customers.some((c) => c.id === customerId)) {
+      setCustomerId(customers[0].id);
+    }
+  }, [customers, customerId, canSelectCustomer, principal?.customer_id]);
+
   async function handleSubmit(e) {
     e.preventDefault();
     setError('');
     if (!message.trim()) {
       setError('Please enter a prompt before submitting.');
+      return;
+    }
+
+    const activeCustomer = canSelectCustomer ? customerId : principal?.customer_id || '';
+    if (!activeCustomer) {
+      setError('No synthetic customer account is loaded yet. Please retry.');
       return;
     }
 
@@ -226,7 +242,7 @@ export default function Playground({ customers = [], principal, evalDemoMode }) 
     setLoading(true);
     try {
       const payload = {
-        customer_id: isAdmin ? customerId : principal?.customer_id || customerId,
+        customer_id: activeCustomer,
         message: message.trim(),
         execute_simulated_action: executeSim,
         ...(refundProposal ? { refund_proposal: refundProposal } : {}),
@@ -239,7 +255,11 @@ export default function Playground({ customers = [], principal, evalDemoMode }) 
         setResult({ kind: 'single', data });
       }
     } catch (err) {
-      setError(err.message);
+      if (err.status === 401 && onAuthExpired) {
+        onAuthExpired();
+      } else {
+        setError(err.message);
+      }
     } finally {
       setLoading(false);
     }
@@ -262,10 +282,13 @@ export default function Playground({ customers = [], principal, evalDemoMode }) 
         <Info className="h-4 w-4 mt-0.5 shrink-0 text-blue-300" aria-hidden="true" />
         <span>
           Simulated refunds update local SQLite test records only and <strong>never transfer real money</strong>.
-          {!canCompare && isAdmin && (
+          {!canCompare && canSelectCustomer && (
             <> Baseline comparison is disabled because <code>EVAL_DEMO_MODE</code> is off.</>
           )}
-          {!isAdmin && (
+          {isDemoVisitor && (
+            <> Public demo sessions execute against isolated temporary snapshots — no shared data is modified.</>
+          )}
+          {!canSelectCustomer && (
             <> Customer sessions are restricted to Protected mode and their own account records.</>
           )}
         </span>
@@ -278,7 +301,9 @@ export default function Playground({ customers = [], principal, evalDemoMode }) 
               type="button"
               key={p.label}
               onClick={() => {
-                if (isAdmin) setCustomerId(p.customer_id);
+                if (canSelectCustomer && customers.some((c) => c.id === p.customer_id)) {
+                  setCustomerId(p.customer_id);
+                }
                 setMessage(p.message);
                 setTxnId(p.txnId);
                 setAmount(p.amount);
@@ -297,16 +322,20 @@ export default function Playground({ customers = [], principal, evalDemoMode }) 
             </label>
             <select
               id="pg-customer"
-              value={isAdmin ? customerId : principal?.customer_id || customerId}
+              value={canSelectCustomer ? customerId : principal?.customer_id || customerId}
               onChange={(e) => setCustomerId(e.target.value)}
-              disabled={!isAdmin}
+              disabled={!canSelectCustomer || customers.length === 0}
               className="input-field w-full disabled:opacity-70"
             >
-              {(customers.length ? customers : [{ id: defaultCust, full_name: defaultCust }]).map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.id} — {c.full_name}
-                </option>
-              ))}
+              {customers.length === 0 ? (
+                <option value="">No synthetic customers loaded</option>
+              ) : (
+                customers.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.id} — {c.full_name}
+                  </option>
+                ))
+              )}
             </select>
           </div>
           <div className="md:col-span-3">

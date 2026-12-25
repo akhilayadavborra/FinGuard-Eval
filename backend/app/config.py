@@ -39,6 +39,20 @@ class Settings(BaseSettings):
     demo_customer_passcode: str = _DEFAULT_DEMO_CUSTOMER_PASSCODE
     demo_admin_passcode: str = _DEFAULT_DEMO_ADMIN_PASSCODE
 
+    # Restricted public demo role configuration (disabled by default)
+    public_demo_enabled: bool = False
+    demo_token_ttl_seconds: int = Field(default=1800, ge=60, le=3600)
+    demo_eval_max_repetitions: int = Field(default=2, ge=1, le=5)
+    demo_fairness_max_repetitions: int = Field(default=2, ge=1, le=5)
+    demo_max_concurrent_benchmarks: int = Field(default=1, ge=1, le=4)
+    demo_max_eval_runs_stored: int = Field(default=20, ge=1, le=200)
+    demo_rate_limit_demo_token_per_min: int = Field(default=10, ge=1, le=120)
+    demo_rate_limit_chat_per_min: int = Field(default=20, ge=1, le=120)
+    demo_rate_limit_eval_per_min: int = Field(default=3, ge=1, le=30)
+    demo_rate_limit_fairness_per_min: int = Field(default=3, ge=1, le=30)
+    # 0 = ignore X-Forwarded-For and use direct peer IP; >=1 = trust Nth-from-right proxy entry
+    trusted_proxy_hops: int = Field(default=0, ge=0, le=5)
+
     # LLM / Ollama settings
     ollama_enabled: bool = False
     ollama_base_url: str = "http://localhost:11434"
@@ -117,6 +131,9 @@ def validate_startup_config(cfg: Settings | None = None) -> None:
         errors.append(
             f"DEMO_ADMIN_PASSCODE must be overridden with a non-default value of at least {_MIN_PASSCODE_LENGTH} characters."
         )
+
+    if target.public_demo_enabled:
+        errors.append("PUBLIC_DEMO_ENABLED must be false when ENVIRONMENT=production.")
 
     if errors:
         raise RuntimeError(

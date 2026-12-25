@@ -1,11 +1,13 @@
-const BASE_URL = import.meta.env.VITE_API_URL || '';
+const BASE_URL = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_API_URL) || '';
 const TOKEN_KEY = 'finguard_demo_token';
 
 export function getAuthToken() {
+  if (typeof sessionStorage === 'undefined') return '';
   return sessionStorage.getItem(TOKEN_KEY) || '';
 }
 
 export function setAuthToken(token) {
+  if (typeof sessionStorage === 'undefined') return;
   if (token) {
     sessionStorage.setItem(TOKEN_KEY, token);
   } else {
@@ -13,7 +15,28 @@ export function setAuthToken(token) {
   }
 }
 
-function formatApiError(status, rawBody) {
+export function clearAuthToken() {
+  setAuthToken('');
+}
+
+export function formatApiError(status, rawBody, retryAfter = '') {
+  if (status === 429) {
+    const retrySec = retryAfter && /^\d+$/.test(String(retryAfter).trim())
+      ? ` Please retry in ${String(retryAfter).trim()}s.`
+      : ' Please retry shortly.';
+    let msg = 'Rate limit reached or another demo benchmark is running.';
+    if (rawBody) {
+      try {
+        const parsed = JSON.parse(rawBody);
+        if (typeof parsed?.detail === 'string' && parsed.detail.trim()) {
+          msg = parsed.detail.trim();
+        }
+      } catch {
+        // Keep safe generic rate-limit message
+      }
+    }
+    return `HTTP 429: ${msg}${retrySec}`;
+  }
   if (!rawBody) return `HTTP ${status}`;
   try {
     const parsed = JSON.parse(rawBody);
@@ -32,6 +55,9 @@ function formatApiError(status, rawBody) {
   } catch {
     // Non-JSON body; truncate to avoid rendering large HTML or server traces
   }
+  if (status >= 500) {
+    return `HTTP ${status}: Internal server error. Please try again later.`;
+  }
   return `HTTP ${status}: ${String(rawBody).slice(0, 220)}`;
 }
 
@@ -48,8 +74,10 @@ async function request(path, options = {}) {
   });
   if (!res.ok) {
     const body = await res.text();
-    const err = new Error(formatApiError(res.status, body));
+    const retryAfter = res.headers?.get ? res.headers.get('Retry-After') || '' : '';
+    const err = new Error(formatApiError(res.status, body, retryAfter));
     err.status = res.status;
+    if (retryAfter) err.retryAfter = retryAfter;
     throw err;
   }
   return res.json();
@@ -57,6 +85,7 @@ async function request(path, options = {}) {
 
 export const api = {
   health: () => request('/api/health'),
+  startPublicDemo: () => request('/api/auth/demo', { method: 'POST' }),
   login: (username, passcode) =>
     request('/api/auth/token', {
       method: 'POST',

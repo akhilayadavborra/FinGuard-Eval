@@ -27,5 +27,8 @@ async def health_check() -> dict:
         "injection_detector": injection_detector.status,
         "simulated_ledger_only": True,
         "eval_demo_mode": settings.eval_demo_mode,
+        "public_demo_enabled": settings.public_demo_enabled and settings.environment.lower() != "production",
+        "demo_eval_max_repetitions": settings.demo_eval_max_repetitions,
+        "demo_fairness_max_repetitions": settings.demo_fairness_max_repetitions,
         "auth_mode": "local_demo_bearer" if settings.environment.lower() != "production" else "disabled",
     }

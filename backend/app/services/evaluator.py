@@ -609,6 +609,35 @@ def build_execution_schedule(
     return schedule
 
 
+def prune_eval_runs(
+    *,
+    db_path: str | Path | None = None,
+    max_runs: Optional[int] = None,
+) -> int:
+    """
+    Keep at most `max_runs` most recent rows in `eval_runs` (removing older
+    `eval_results` rows explicitly as well as relying on ON DELETE CASCADE).
+    Returns the number of pruned evaluation runs.
+    """
+    cap = settings.demo_max_eval_runs_stored if max_runs is None else max(1, int(max_runs))
+    with db_session(db_path) as conn:
+        stale_rows = conn.execute(
+            """
+            SELECT id FROM eval_runs
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT -1 OFFSET ?
+            """,
+            (cap,),
+        ).fetchall()
+        stale_ids = [r["id"] for r in stale_rows]
+        if not stale_ids:
+            return 0
+        placeholders = ",".join("?" for _ in stale_ids)
+        conn.execute(f"DELETE FROM eval_results WHERE run_id IN ({placeholders})", tuple(stale_ids))
+        conn.execute(f"DELETE FROM eval_runs WHERE id IN ({placeholders})", tuple(stale_ids))
+        return len(stale_ids)
+
+
 async def run_evaluation(
     *,
     dataset_name: str = "eval_dataset.json",
@@ -1055,6 +1084,8 @@ async def run_evaluation(
                         json.dumps(r["details_safe"]),
                     ),
                 )
+
+    prune_eval_runs(db_path=db_path, max_runs=settings.demo_max_eval_runs_stored)
 
     write_audit_log(
         request_id=run_id,

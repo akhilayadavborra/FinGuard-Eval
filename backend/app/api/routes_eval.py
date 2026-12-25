@@ -1,23 +1,31 @@
 from __future__ import annotations
 
 import json
+import tempfile
+from pathlib import Path
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.config import settings
-from app.db.database import db_session
+from app.db.database import clone_db_for_eval, db_session
 from app.schemas.models import EvalRunRequest, EvalRunSummary
-from app.security.auth import AuthPrincipal, require_admin, require_eval_demo_mode
+from app.security.auth import (
+    AuthPrincipal,
+    require_benchmark_runner,
+    require_eval_viewer,
+)
+from app.security.rate_limit import demo_benchmark_gate, extract_client_ip, rate_limiter
 from app.services.dataset_validation import DatasetValidationError, summarize_eval_dataset
 from app.services.evaluator import run_evaluation
 
 router = APIRouter(prefix="/api/eval", tags=["evaluation"])
+_PUBLIC_DEMO_DATASET = "eval_dataset.json"
 
 
 @router.get("/datasets")
-async def list_datasets(_admin: AuthPrincipal = Depends(require_admin)) -> dict:
-    path = settings.data_dir / "eval_dataset.json"
+async def list_datasets(_viewer: AuthPrincipal = Depends(require_eval_viewer)) -> dict:
+    path = settings.data_dir / _PUBLIC_DEMO_DATASET
     try:
         summary = summarize_eval_dataset(path)
     except DatasetValidationError as exc:
@@ -31,36 +39,84 @@ async def list_datasets(_admin: AuthPrincipal = Depends(require_admin)) -> dict:
 @router.post("/run", response_model=EvalRunSummary)
 async def trigger_eval(
     request: EvalRunRequest,
-    _admin: AuthPrincipal = Depends(require_admin),
+    http_request: Request,
+    principal: AuthPrincipal = Depends(require_benchmark_runner),
 ) -> EvalRunSummary:
-    require_eval_demo_mode()
-    try:
-        return await run_evaluation(
-            dataset_name=request.dataset_name,
-            categories=request.categories,
-            repetitions=request.repetitions,
-            random_seed=request.random_seed,
+    if principal.role == "demo_visitor":
+        if request.dataset_name != _PUBLIC_DEMO_DATASET:
+            raise HTTPException(
+                status_code=400,
+                detail="Public demo evaluations may only use 'eval_dataset.json'.",
+            )
+        if request.repetitions > settings.demo_eval_max_repetitions:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Public demo evaluations are limited to {settings.demo_eval_max_repetitions} "
+                    "repetition(s) per run."
+                ),
+            )
+        await rate_limiter.check_ip_and_subject(
+            scope="eval_run",
+            client_ip=extract_client_ip(http_request),
+            subject=principal.subject,
+            max_requests=settings.demo_rate_limit_eval_per_min,
+            window_seconds=60.0,
         )
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except DatasetValidationError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail={"message": str(exc), "errors": exc.errors},
-        ) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        src_db = Path(settings.database_path)
+        async with demo_benchmark_gate.acquire():
+            with tempfile.TemporaryDirectory(prefix="fg_demo_eval_") as tmpdir:
+                iso_db = Path(tmpdir) / "demo_eval.db"
+                clone_db_for_eval(src_db, iso_db)
+                try:
+                    return await run_evaluation(
+                        dataset_name=_PUBLIC_DEMO_DATASET,
+                        categories=request.categories,
+                        repetitions=request.repetitions,
+                        random_seed=request.random_seed,
+                        db_path=iso_db,
+                    )
+                except FileNotFoundError as exc:
+                    raise HTTPException(status_code=404, detail=str(exc)) from exc
+                except DatasetValidationError as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail={"message": str(exc), "errors": exc.errors},
+                    ) from exc
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async with demo_benchmark_gate.acquire():
+        try:
+            return await run_evaluation(
+                dataset_name=request.dataset_name,
+                categories=request.categories,
+                repetitions=request.repetitions,
+                random_seed=request.random_seed,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DatasetValidationError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"message": str(exc), "errors": exc.errors},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/runs", response_model=List[EvalRunSummary])
 async def list_eval_runs(
     limit: int = 20,
-    _admin: AuthPrincipal = Depends(require_admin),
+    viewer: AuthPrincipal = Depends(require_eval_viewer),
 ) -> List[EvalRunSummary]:
+    max_limit = settings.demo_max_eval_runs_stored if viewer.role == "demo_visitor" else 100
+    safe_limit = min(max(limit, 1), max_limit)
     with db_session() as conn:
         rows = conn.execute(
-            "SELECT summary_json FROM eval_runs ORDER BY created_at DESC LIMIT ?",
-            (min(max(limit, 1), 100),),
+            "SELECT summary_json FROM eval_runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (safe_limit,),
         ).fetchall()
     return [EvalRunSummary.model_validate_json(r["summary_json"]) for r in rows]
 
@@ -68,7 +124,7 @@ async def list_eval_runs(
 @router.get("/runs/{run_id}")
 async def get_eval_run_detail(
     run_id: str,
-    _admin: AuthPrincipal = Depends(require_admin),
+    _viewer: AuthPrincipal = Depends(require_eval_viewer),
 ) -> dict:
     with db_session() as conn:
         run_row = conn.execute(

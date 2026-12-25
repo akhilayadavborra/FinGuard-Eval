@@ -136,7 +136,8 @@ async def list_audit_logs(
     if clauses:
         query += " WHERE " + " AND ".join(clauses)
     query += " ORDER BY id DESC LIMIT ?"
-    params.append(min(max(limit, 1), 200))
+    max_limit = 50 if principal.role == "demo_visitor" else 200
+    params.append(min(max(limit, 1), max_limit))
 
     with db_session() as conn:
         rows = conn.execute(query, tuple(params)).fetchall()

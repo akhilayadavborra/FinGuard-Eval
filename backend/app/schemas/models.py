@@ -100,7 +100,7 @@ class TokenRequest(BaseModel):
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
-    role: Literal["customer", "admin"]
+    role: Literal["customer", "demo_visitor", "admin"]
     customer_id: Optional[str] = None
     expires_in: int
     demo_auth_warning: str

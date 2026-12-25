@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ShieldCheck,
   LayoutDashboard,
@@ -9,8 +9,11 @@ import {
   FileLock2,
   LogOut,
   X,
+  Play,
+  RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
-import { api, getAuthToken, setAuthToken } from './api';
+import { api, clearAuthToken, getAuthToken, setAuthToken } from './api';
 import OverviewDashboard from './components/OverviewDashboard';
 import Playground from './components/Playground';
 import PolicyGateView from './components/PolicyGateView';
@@ -35,15 +38,36 @@ export default function App() {
   const [refunds, setRefunds] = useState([]);
   const [latestRun, setLatestRun] = useState(null);
   const [evalRuns, setEvalRuns] = useState([]);
+  const [ephemeralRunIds, setEphemeralRunIds] = useState([]);
+  const [fairnessReport, setFairnessReport] = useState(null);
   const [loadingEval, setLoadingEval] = useState(false);
   const [apiError, setApiError] = useState('');
   const [principal, setPrincipal] = useState(null);
-  const [loginUser, setLoginUser] = useState('admin');
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const [loginUser, setLoginUser] = useState('');
   const [loginPass, setLoginPass] = useState('');
   const [loginError, setLoginError] = useState('');
   const [signingIn, setSigningIn] = useState(false);
+  const [launchingDemo, setLaunchingDemo] = useState(false);
 
-  async function refreshData() {
+  const handleAuthExpired = useCallback((message) => {
+    clearAuthToken();
+    setPrincipal(null);
+    setCustomers([]);
+    setTransactions([]);
+    setRefunds([]);
+    setLatestRun(null);
+    setEvalRuns([]);
+    setEphemeralRunIds([]);
+    setFairnessReport(null);
+    setSessionExpired(true);
+    setLoginError(
+      message || 'Your session has expired. Launch a new demo session or sign in again to continue.'
+    );
+    setTab('overview');
+  }, []);
+
+  const refreshData = useCallback(async () => {
     try {
       const h = await api.health();
       setHealth(h);
@@ -53,44 +77,80 @@ export default function App() {
       }
       const me = await api.me();
       setPrincipal(me);
+      setSessionExpired(false);
       const [c, t, rf] = await Promise.all([api.customers(), api.transactions(), api.refunds()]);
       setCustomers(c.customers || []);
       setTransactions(t.transactions || []);
       setRefunds(rf.refunds || []);
-      if (me.role === 'admin') {
-        const runs = await api.listEvalRuns();
-        setEvalRuns(runs || []);
+      if (me.role === 'admin' || me.role === 'demo_visitor') {
+        const persisted = (await api.listEvalRuns()) || [];
+        setEvalRuns((prev) => {
+          const persistedIds = new Set(persisted.map((r) => r.run_id));
+          const inMemoryOnly = prev.filter((r) => !persistedIds.has(r.run_id));
+          return [...inMemoryOnly, ...persisted];
+        });
         setLatestRun((prev) => {
-          if (prev && (runs || []).some((r) => r.run_id === prev.run_id)) return prev;
-          return runs && runs.length > 0 ? runs[0] : null;
+          if (prev) return prev;
+          return persisted.length > 0 ? persisted[0] : null;
         });
       } else {
         setEvalRuns([]);
         setLatestRun(null);
+        setEphemeralRunIds([]);
+        setFairnessReport(null);
       }
       setApiError('');
     } catch (err) {
-      if (err.status === 401 || String(err.message).toLowerCase().includes('authentication')) {
-        setAuthToken('');
+      if (err.status === 401 || String(err.message).toLowerCase().includes('authentication token')) {
+        handleAuthExpired();
+      } else if (err.status === 403 && getAuthToken()) {
+        clearAuthToken();
         setPrincipal(null);
+        setLoginError(err.message || 'Session access denied. Please start a new session.');
       } else {
-        setApiError(`Backend request failed: ${err.message}. Ensure FastAPI is running on port 8000.`);
+        setApiError(`Unable to reach the backend API: ${err.message}`);
       }
     }
-  }
+  }, [handleAuthExpired]);
 
   useEffect(() => {
     refreshData();
-  }, []);
+  }, [refreshData]);
+
+  async function handleStartPublicDemo() {
+    setLoginError('');
+    setApiError('');
+    setLaunchingDemo(true);
+    try {
+      const res = await api.startPublicDemo();
+      setAuthToken(res.access_token);
+      setSessionExpired(false);
+      setEphemeralRunIds([]);
+      setFairnessReport(null);
+      setLatestRun(null);
+      setEvalRuns([]);
+      await refreshData();
+    } catch (err) {
+      setLoginError(`Could not launch public demo: ${err.message}`);
+    } finally {
+      setLaunchingDemo(false);
+    }
+  }
 
   async function handleLogin(e) {
     e.preventDefault();
     setLoginError('');
+    setApiError('');
     setSigningIn(true);
     try {
       const res = await api.login(loginUser.trim(), loginPass);
       setAuthToken(res.access_token);
       setLoginPass('');
+      setSessionExpired(false);
+      setEphemeralRunIds([]);
+      setFairnessReport(null);
+      setLatestRun(null);
+      setEvalRuns([]);
       await refreshData();
     } catch (err) {
       setLoginError(`Sign-in failed: ${err.message}`);
@@ -100,14 +160,18 @@ export default function App() {
   }
 
   function handleLogout() {
-    setAuthToken('');
+    clearAuthToken();
     setPrincipal(null);
     setCustomers([]);
     setTransactions([]);
     setRefunds([]);
     setLatestRun(null);
     setEvalRuns([]);
+    setEphemeralRunIds([]);
+    setFairnessReport(null);
     setApiError('');
+    setSessionExpired(false);
+    setLoginError('');
     setTab('overview');
   }
 
@@ -115,21 +179,38 @@ export default function App() {
     setLoadingEval(true);
     setApiError('');
     try {
+      const isDemoVisitor = principal?.role === 'demo_visitor';
+      const defaultReps = isDemoVisitor ? 1 : 5;
       const payload = {
         dataset_name: 'eval_dataset.json',
+        repetitions: defaultReps,
         ...overrides,
       };
       const summary = await api.runEval(payload);
+      if (isDemoVisitor) {
+        setEphemeralRunIds((prev) =>
+          prev.includes(summary.run_id) ? prev : [summary.run_id, ...prev]
+        );
+      }
       setLatestRun(summary);
       setEvalRuns((prev) => [summary, ...prev.filter((r) => r.run_id !== summary.run_id)]);
+      if (summary.fairness) {
+        setFairnessReport(summary.fairness);
+      }
     } catch (err) {
-      setApiError(`Evaluation failed: ${err.message}`);
+      if (err.status === 401) {
+        handleAuthExpired();
+      } else {
+        setApiError(`Evaluation failed: ${err.message}`);
+      }
     } finally {
       setLoadingEval(false);
     }
   }
 
   const evalDemoMode = Boolean(health?.eval_demo_mode);
+  const publicDemoEnabled = Boolean(health?.public_demo_enabled);
+  const isDemoVisitor = principal?.role === 'demo_visitor';
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
@@ -195,14 +276,70 @@ export default function App() {
         )}
 
         {!principal ? (
-          <div className="max-w-md mx-auto py-6">
+          <div className="max-w-lg mx-auto py-6 space-y-4">
+            {sessionExpired && (
+              <div
+                role="alert"
+                className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 flex items-start gap-2"
+              >
+                <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-amber-300" aria-hidden="true" />
+                <div className="space-y-1">
+                  <div className="font-semibold text-amber-100">Session expired</div>
+                  <div>{loginError || 'Launch a new interactive demo session or sign in again.'}</div>
+                </div>
+              </div>
+            )}
+
+            {publicDemoEnabled && (
+              <div className="card border-blue-500/40 space-y-3">
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-lg font-semibold text-white">Public Interactive Demo</h2>
+                    <span className="badge-info">No Passcode Required</span>
+                  </div>
+                  <p className="text-xs text-slate-300 mt-1.5">
+                    Explore all six sections — Overview, Compare Mode, Policy Gate, Benchmarks, Fairness, and Audit Logs — in a restricted sandbox using synthetic seeded records and a simulated SQLite ledger. No real money is transferred, and administrative reset is disabled.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleStartPublicDemo}
+                  disabled={launchingDemo}
+                  className="btn-primary w-full"
+                >
+                  {launchingDemo ? (
+                    <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Play className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  {launchingDemo
+                    ? 'Launching Demo Session...'
+                    : sessionExpired
+                    ? 'Launch New Demo Session'
+                    : 'Launch Interactive Demo'}
+                </button>
+                {loginError && !sessionExpired && (
+                  <div
+                    role="alert"
+                    className="rounded border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+                  >
+                    {loginError}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {health && !publicDemoEnabled && (
+              <div className="rounded-lg border border-slate-800 bg-slate-900/70 px-4 py-2.5 text-xs text-slate-400">
+                Public interactive demo access is currently disabled on this server. Sign in below with an authorized account.
+              </div>
+            )}
+
             <form onSubmit={handleLogin} className="card space-y-4">
               <div>
-                <h2 className="text-lg font-semibold text-white">Local Demo Sign-In</h2>
+                <h2 className="text-base font-semibold text-white">Credential Sign-In</h2>
                 <p className="text-xs text-slate-400 mt-1">
-                  Lightweight HMAC bearer-token authentication for local evaluation only (not production-grade auth). Sign in as{' '}
-                  <code className="text-slate-200">admin</code> or a simulated customer ID (e.g.{' '}
-                  <code className="text-slate-200">CUST-101</code>).
+                  Lightweight HMAC bearer-token sign-in for local evaluation only (not production-grade auth). Use an authorized account or simulated customer ID.
                 </p>
               </div>
               <div>
@@ -216,12 +353,13 @@ export default function App() {
                   required
                   value={loginUser}
                   onChange={(e) => setLoginUser(e.target.value)}
+                  placeholder="e.g. CUST-101"
                   className="input-field w-full"
                 />
               </div>
               <div>
                 <label htmlFor="login-pass" className="block text-xs font-medium text-slate-300 mb-1">
-                  Demo Passcode
+                  Passcode
                 </label>
                 <input
                   id="login-pass"
@@ -233,12 +371,12 @@ export default function App() {
                   className="input-field w-full"
                 />
               </div>
-              {loginError && (
+              {loginError && !publicDemoEnabled && !sessionExpired && (
                 <div role="alert" className="rounded border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
                   {loginError}
                 </div>
               )}
-              <button type="submit" disabled={signingIn} className="btn-primary w-full">
+              <button type="submit" disabled={signingIn} className="btn-secondary w-full py-2 text-sm">
                 {signingIn ? 'Signing in...' : 'Sign In'}
               </button>
               {health && (
@@ -253,6 +391,9 @@ export default function App() {
           <>
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 border-b border-slate-800/80 pb-3">
               <div className="flex flex-wrap items-center gap-2">
+                {isDemoVisitor && (
+                  <span className="badge-info">Public Demo Sandbox · Synthetic Data</span>
+                )}
                 <span className="badge-neutral">Simulated Ledger Only</span>
                 <span className={evalDemoMode ? 'badge-warn' : 'badge-info'}>
                   Eval Demo Mode: {evalDemoMode ? 'ON' : 'OFF'}
@@ -274,6 +415,7 @@ export default function App() {
               <OverviewDashboard
                 latestRun={latestRun}
                 evalRuns={evalRuns}
+                ephemeralRunIds={ephemeralRunIds}
                 onSelectRun={setLatestRun}
                 onRunEval={() => handleRunEval()}
                 loadingEval={loadingEval}
@@ -288,6 +430,7 @@ export default function App() {
                 customers={customers}
                 principal={principal}
                 evalDemoMode={evalDemoMode}
+                onAuthExpired={handleAuthExpired}
               />
             )}
             {tab === 'policy' && (
@@ -298,26 +441,40 @@ export default function App() {
                 principal={principal}
                 evalDemoMode={evalDemoMode}
                 onRefreshData={refreshData}
+                onAuthExpired={handleAuthExpired}
               />
             )}
             {tab === 'eval' && (
               <EvaluationView
                 latestRun={latestRun}
                 evalRuns={evalRuns}
+                ephemeralRunIds={ephemeralRunIds}
                 onSelectRun={setLatestRun}
                 onRunEval={handleRunEval}
                 loadingEval={loadingEval}
+                health={health}
                 principal={principal}
                 evalDemoMode={evalDemoMode}
+                onAuthExpired={handleAuthExpired}
               />
             )}
             {tab === 'fairness' && (
               <FairnessView
-                initialReport={latestRun?.fairness}
+                initialReport={fairnessReport || latestRun?.fairness}
+                report={fairnessReport}
+                onReportChange={setFairnessReport}
+                health={health}
                 principal={principal}
+                evalDemoMode={evalDemoMode}
+                onAuthExpired={handleAuthExpired}
               />
             )}
-            {tab === 'audit' && <AuditLogView principal={principal} />}
+            {tab === 'audit' && (
+              <AuditLogView
+                principal={principal}
+                onAuthExpired={handleAuthExpired}
+              />
+            )}
           </>
         )}
       </main>

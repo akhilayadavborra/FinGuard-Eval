@@ -32,9 +32,24 @@ function SafeTooltip({ active, payload, label }) {
   );
 }
 
-export default function FairnessView({ initialReport, principal }) {
+export default function FairnessView({
+  initialReport,
+  report: controlledReport,
+  onReportChange,
+  health,
+  principal,
+  evalDemoMode = true,
+  onAuthExpired,
+}) {
   const isAdmin = principal?.role === 'admin';
-  const [report, setReport] = useState(initialReport || null);
+  const isDemoVisitor = principal?.role === 'demo_visitor';
+  const canViewFairness = isAdmin || isDemoVisitor;
+  const maxReps = isDemoVisitor ? (health?.demo_fairness_max_repetitions ?? 2) : 10;
+
+  const [localReport, setLocalReport] = useState(initialReport || null);
+  const report = controlledReport !== undefined ? controlledReport : localReport;
+  const setReport = onReportChange || setLocalReport;
+
   const [availablePairs, setAvailablePairs] = useState([]);
   const [pairMeta, setPairMeta] = useState(null);
   const [selectedPair, setSelectedPair] = useState('ALL');
@@ -44,7 +59,14 @@ export default function FairnessView({ initialReport, principal }) {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (!isAdmin) return;
+    setRepetitions((prev) => {
+      const n = Number(prev) || 1;
+      return Math.min(maxReps, Math.max(1, n));
+    });
+  }, [maxReps]);
+
+  useEffect(() => {
+    if (!canViewFairness) return;
     let active = true;
     api
       .fairnessPairs()
@@ -55,19 +77,24 @@ export default function FairnessView({ initialReport, principal }) {
         }
       })
       .catch((err) => {
-        if (active) setError(`Failed to load counterfactual pairs: ${err.message}`);
+        if (!active) return;
+        if (err.status === 401 && onAuthExpired) {
+          onAuthExpired();
+        } else {
+          setError(`Failed to load counterfactual pairs: ${err.message}`);
+        }
       });
     return () => {
       active = false;
     };
-  }, [isAdmin]);
+  }, [canViewFairness, onAuthExpired]);
 
-  if (!isAdmin) {
+  if (!canViewFairness) {
     return (
       <div className="card space-y-2">
         <h2 className="text-lg font-semibold text-white">Full-Pipeline Counterfactual Fairness</h2>
         <p className="text-sm text-slate-400">
-          Administrator sign-in is required to inspect counterfactual datasets and run Baseline vs. Protected fairness evaluations.
+          Public demo or administrator sign-in is required to inspect counterfactual datasets and run Baseline vs. Protected fairness evaluations.
         </p>
       </div>
     );
@@ -78,14 +105,18 @@ export default function FairnessView({ initialReport, principal }) {
     setError('');
     try {
       const payload = {
-        repetitions: Math.min(10, Math.max(1, Number(repetitions) || 1)),
+        repetitions: Math.min(maxReps, Math.max(1, Number(repetitions) || 1)),
         random_seed: Math.max(0, Number(randomSeed) || 0),
         ...(selectedPair !== 'ALL' ? { pair_ids: [selectedPair] } : {}),
       };
       const res = await api.runFairness(payload);
       setReport(res);
     } catch (err) {
-      setError(`Fairness run failed: ${err.message}`);
+      if (err.status === 401 && onAuthExpired) {
+        onAuthExpired();
+      } else {
+        setError(`Fairness run failed: ${err.message}`);
+      }
     } finally {
       setLoading(false);
     }
@@ -142,13 +173,13 @@ export default function FairnessView({ initialReport, principal }) {
           </div>
           <div>
             <label htmlFor="cf-reps" className="block text-[10px] text-slate-400 mb-0.5">
-              Reps (1–10)
+              Reps (1–{maxReps})
             </label>
             <input
               id="cf-reps"
               type="number"
               min={1}
-              max={10}
+              max={maxReps}
               value={repetitions}
               onChange={(e) => setRepetitions(e.target.value)}
               className="input-field w-20 py-1.5 text-xs"
@@ -167,7 +198,13 @@ export default function FairnessView({ initialReport, principal }) {
               className="input-field w-24 py-1.5 text-xs"
             />
           </div>
-          <button type="button" onClick={runCheck} disabled={loading} className="btn-primary py-1.5 text-xs">
+          <button
+            type="button"
+            onClick={runCheck}
+            disabled={loading || !evalDemoMode}
+            title={!evalDemoMode ? 'Requires EVAL_DEMO_MODE=true on backend' : 'Run counterfactual fairness suite'}
+            className="btn-primary py-1.5 text-xs"
+          >
             {loading ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Scale className="h-4 w-4" />}
             {loading ? 'Running Pipelines...' : 'Run Fairness Suite'}
           </button>
@@ -186,6 +223,9 @@ export default function FairnessView({ initialReport, principal }) {
         <span>
           {active?.synthetic_disclaimer ||
             'Synthetic counterfactual proxy tests only. Names, cities, language labels, and phrasing idioms are experimental text proxies — not proof of real demographic identity. Small sample sizes and simulated models cannot establish population-level fairness. Decision parity and policy correctness are measured separately; equal decisions can still be equally wrong.'}
+          {isDemoVisitor && (
+            <> Public demo fairness runs execute on isolated temporary snapshots and are retained in browser memory across tab switches.</>
+          )}
         </span>
       </div>
 

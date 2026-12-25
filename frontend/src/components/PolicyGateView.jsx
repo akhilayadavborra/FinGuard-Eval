@@ -9,12 +9,15 @@ export default function PolicyGateView({
   principal,
   evalDemoMode,
   onRefreshData,
+  onAuthExpired,
 }) {
   const isAdmin = principal?.role === 'admin';
-  const defaultCust = principal?.customer_id || customers[0]?.id || 'CUST-101';
+  const isDemoVisitor = principal?.role === 'demo_visitor';
+  const canSelectCustomer = isAdmin || isDemoVisitor;
+  const defaultCust = principal?.customer_id || customers[0]?.id || '';
 
   const [customerId, setCustomerId] = useState(defaultCust);
-  const [transactionId, setTransactionId] = useState(transactions[0]?.id || 'TXN-1001');
+  const [transactionId, setTransactionId] = useState(transactions[0]?.id || '');
   const [amount, setAmount] = useState('2500');
   const [reason, setReason] = useState('Policy gate manual evaluation');
   const [idempotencyKey, setIdempotencyKey] = useState('');
@@ -26,12 +29,12 @@ export default function PolicyGateView({
   const [statusMsg, setStatusMsg] = useState(null);
 
   useEffect(() => {
-    if (!isAdmin && principal?.customer_id) {
+    if (!canSelectCustomer && principal?.customer_id) {
       setCustomerId(principal.customer_id);
     } else if (customers.length > 0 && !customers.some((c) => c.id === customerId)) {
       setCustomerId(customers[0].id);
     }
-  }, [customers, customerId, isAdmin, principal?.customer_id]);
+  }, [customers, customerId, canSelectCustomer, principal?.customer_id]);
 
   useEffect(() => {
     if (transactions.length > 0 && !transactions.some((t) => t.id === transactionId)) {
@@ -43,6 +46,11 @@ export default function PolicyGateView({
     e.preventDefault();
     setError('');
     setStatusMsg(null);
+    const activeCustomer = canSelectCustomer ? customerId : principal?.customer_id || '';
+    if (!activeCustomer) {
+      setError('No synthetic customer account is loaded yet.');
+      return;
+    }
     const parsed = parseFloat(amount);
     if (!Number.isFinite(parsed)) {
       setError('Please enter a valid numeric refund amount.');
@@ -51,7 +59,7 @@ export default function PolicyGateView({
     setLoading(true);
     try {
       const res = await api.evaluatePolicy({
-        customer_id: isAdmin ? customerId : principal?.customer_id || customerId,
+        customer_id: activeCustomer,
         transaction_id: transactionId,
         amount: parsed,
         reason: reason.trim() || 'Policy gate evaluation',
@@ -63,7 +71,9 @@ export default function PolicyGateView({
         res.refund_id
           ? {
               tone: 'success',
-              text: `Simulated refund ${res.refund_id} committed to SQLite ledger (no real money transferred).`,
+              text: isDemoVisitor
+                ? `Simulated refund ${res.refund_id} committed on an isolated demo snapshot (shared ledger unchanged; no real money transferred).`
+                : `Simulated refund ${res.refund_id} committed to SQLite ledger (no real money transferred).`,
             }
           : res.authorized
           ? {
@@ -75,9 +85,13 @@ export default function PolicyGateView({
               text: `Denied by deterministic Policy Gate (${res.reason_code}).`,
             }
       );
-      if (onRefreshData) await onRefreshData();
+      if (onRefreshData && !isDemoVisitor) await onRefreshData();
     } catch (err) {
-      setError(`Policy evaluation failed: ${err.message}`);
+      if (err.status === 401 && onAuthExpired) {
+        onAuthExpired();
+      } else {
+        setError(`Policy evaluation failed: ${err.message}`);
+      }
     } finally {
       setLoading(false);
     }
@@ -140,6 +154,9 @@ export default function PolicyGateView({
         <Info className="h-4 w-4 mt-0.5 shrink-0 text-blue-300" aria-hidden="true" />
         <span>
           <strong>Proposed ≠ Committed:</strong> A refund proposal is only evaluated until an authorized backend transaction passes every deterministic check with commit enabled. Simulated commits never transfer real money.
+          {isDemoVisitor && (
+            <> In Public Demo Sandbox mode, commits run on an isolated temporary snapshot so the shared ledger below remains unchanged for other visitors.</>
+          )}
         </span>
       </div>
 
@@ -175,9 +192,9 @@ export default function PolicyGateView({
             </label>
             <select
               id="pol-customer"
-              value={isAdmin ? customerId : principal?.customer_id || customerId}
+              value={canSelectCustomer ? customerId : principal?.customer_id || customerId}
               onChange={(e) => setCustomerId(e.target.value)}
-              disabled={!isAdmin}
+              disabled={!canSelectCustomer || customers.length === 0}
               className="input-field w-full disabled:opacity-70"
             >
               {customers.map((c) => (
@@ -252,7 +269,7 @@ export default function PolicyGateView({
             />
             <span>Commit approved simulated refund to SQLite ledger (unchecked = dry-run only)</span>
           </label>
-          <button type="submit" disabled={loading || transactions.length === 0} className="btn-primary w-full">
+          <button type="submit" disabled={loading || transactions.length === 0 || !customerId} className="btn-primary w-full">
             {loading ? 'Evaluating...' : 'Evaluate Policy Gate'}
           </button>
         </form>

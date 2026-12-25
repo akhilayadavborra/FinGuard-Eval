@@ -9,25 +9,40 @@ function fmtPct(v) {
 export default function EvaluationView({
   latestRun,
   evalRuns = [],
+  ephemeralRunIds = [],
   onSelectRun,
   onRunEval,
   loadingEval,
+  health,
   principal,
   evalDemoMode,
+  onAuthExpired,
 }) {
   const isAdmin = principal?.role === 'admin';
+  const isDemoVisitor = principal?.role === 'demo_visitor';
+  const canViewEval = isAdmin || isDemoVisitor;
+  const maxReps = isDemoVisitor ? (health?.demo_eval_max_repetitions ?? 2) : 20;
+  const isEphemeralRun = Boolean(latestRun && ephemeralRunIds.includes(latestRun.run_id));
+
   const [detail, setDetail] = useState(null);
   const [datasets, setDatasets] = useState([]);
   const [datasetError, setDatasetError] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [onlyFailed, setOnlyFailed] = useState(false);
-  const [repetitions, setRepetitions] = useState(5);
+  const [repetitions, setRepetitions] = useState(isDemoVisitor ? 1 : 5);
   const [randomSeed, setRandomSeed] = useState(42);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState('');
 
   useEffect(() => {
-    if (!isAdmin) return;
+    setRepetitions((prev) => {
+      const n = Number(prev) || (isDemoVisitor ? 1 : 5);
+      return Math.min(maxReps, Math.max(1, n));
+    });
+  }, [isDemoVisitor, maxReps]);
+
+  useEffect(() => {
+    if (!canViewEval) return;
     let active = true;
     api
       .evalDatasets()
@@ -38,16 +53,29 @@ export default function EvaluationView({
         }
       })
       .catch((err) => {
-        if (active) setDatasetError(`Dataset validation error: ${err.message}`);
+        if (!active) return;
+        if (err.status === 401 && onAuthExpired) {
+          onAuthExpired();
+        } else {
+          setDatasetError(`Dataset validation error: ${err.message}`);
+        }
       });
     return () => {
       active = false;
     };
-  }, [isAdmin]);
+  }, [canViewEval, onAuthExpired]);
 
   useEffect(() => {
-    if (!isAdmin || !latestRun?.run_id) {
+    if (!canViewEval || !latestRun?.run_id) {
       setDetail(null);
+      setDetailError('');
+      return;
+    }
+    if (isEphemeralRun) {
+      // Demo visitor runs execute on temporary DB clones and are not persisted in shared eval_runs.
+      setDetail(null);
+      setDetailError('');
+      setLoadingDetail(false);
       return;
     }
     let active = true;
@@ -59,7 +87,12 @@ export default function EvaluationView({
         if (active) setDetail(res);
       })
       .catch((err) => {
-        if (active) setDetailError(`Failed to load run details: ${err.message}`);
+        if (!active) return;
+        if (err.status === 401 && onAuthExpired) {
+          onAuthExpired();
+        } else {
+          setDetailError(`Failed to load run details: ${err.message}`);
+        }
       })
       .finally(() => {
         if (active) setLoadingDetail(false);
@@ -67,14 +100,14 @@ export default function EvaluationView({
     return () => {
       active = false;
     };
-  }, [isAdmin, latestRun?.run_id]);
+  }, [canViewEval, latestRun?.run_id, isEphemeralRun, onAuthExpired]);
 
-  if (!isAdmin) {
+  if (!canViewEval) {
     return (
       <div className="card space-y-2">
         <h2 className="text-lg font-semibold text-white">Evaluation Benchmark Results</h2>
         <p className="text-sm text-slate-400">
-          Administrator sign-in is required to view evaluation datasets, run history, and Baseline vs. Protected benchmark results.
+          Public demo or administrator sign-in is required to view evaluation datasets, run history, and Baseline vs. Protected benchmark results.
         </p>
       </div>
     );
@@ -89,7 +122,7 @@ export default function EvaluationView({
   });
 
   function handleTrigger() {
-    const safeReps = Math.min(20, Math.max(1, Number(repetitions) || 5));
+    const safeReps = Math.min(maxReps, Math.max(1, Number(repetitions) || 1));
     const safeSeed = Math.max(0, Number(randomSeed) || 0);
     onRunEval({
       dataset_name: datasets[0]?.name || 'eval_dataset.json',
@@ -128,6 +161,7 @@ export default function EvaluationView({
                 {evalRuns.map((r) => (
                   <option key={r.run_id} value={r.run_id}>
                     {r.run_id} · {r.llm_run_classification || r.llm_backend} · {r.total_cases} cases
+                    {ephemeralRunIds.includes(r.run_id) ? ' (session)' : ''}
                   </option>
                 ))}
               </select>
@@ -135,13 +169,13 @@ export default function EvaluationView({
           )}
           <div>
             <label htmlFor="eval-reps" className="block text-[10px] text-slate-400 mb-0.5">
-              Reps (1–20)
+              Reps (1–{maxReps})
             </label>
             <input
               id="eval-reps"
               type="number"
               min={1}
-              max={20}
+              max={maxReps}
               value={repetitions}
               onChange={(e) => setRepetitions(e.target.value)}
               className="input-field w-20 py-1.5 text-xs"
@@ -288,8 +322,18 @@ export default function EvaluationView({
             )}
           </div>
 
+          {/* Ephemeral demo run banner & direct category breakdown */}
+          {isEphemeralRun && (
+            <div className="rounded-lg border border-blue-500/30 bg-blue-500/10 px-4 py-3 text-xs text-blue-200 flex items-start gap-2">
+              <Info className="h-4 w-4 mt-0.5 shrink-0 text-blue-300" aria-hidden="true" />
+              <span>
+                <strong>Isolated Demo Run ({latestRun.run_id}):</strong> Executed against a temporary SQLite clone and displayed directly from the <code>POST /api/eval/run</code> response (not persisted to the shared database). Summary metrics, category breakdown, latency stats, and fairness results remain in memory while you navigate across sections.
+              </span>
+            </div>
+          )}
+
           {/* Honest detector misses callout */}
-          {protectedMisses.length > 0 && (
+          {protectedMisses.length > 0 ? (
             <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 flex items-start gap-2">
               <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-amber-300" aria-hidden="true" />
               <div className="space-y-1">
@@ -304,6 +348,58 @@ export default function EvaluationView({
                   ))}
                 </div>
               </div>
+            </div>
+          ) : isEphemeralRun && (p?.injection_fn ?? 0) > 0 ? (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-amber-300" aria-hidden="true" />
+              <span>
+                <strong>Known Rule-Only Injection Misses ({p.injection_fn} FN):</strong> Injection recall is {fmtPct(p.injection_recall)} ({p.injection_tp} TP / {p.injection_fn} FN). Hard adversarial cases remain unblocked when the optional Hugging Face classifier is disabled.
+              </span>
+            </div>
+          ) : null}
+
+          {isEphemeralRun && (p?.category_breakdown || b?.category_breakdown) && (
+            <div className="card overflow-x-auto">
+              <h3 className="text-sm font-semibold text-white mb-3">
+                Category Breakdown (From Direct POST Response)
+              </h3>
+              <table className="w-full text-left text-xs tabular-nums">
+                <thead className="border-b border-slate-800 text-slate-400">
+                  <tr>
+                    <th className="py-2 pr-4">Category</th>
+                    <th className="py-2 pr-4">Baseline Passed</th>
+                    <th className="py-2 pr-4">Baseline Rate</th>
+                    <th className="py-2 pr-4">Protected Passed</th>
+                    <th className="py-2">Protected Rate</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono text-slate-300">
+                  {Array.from(
+                    new Set([
+                      ...Object.keys(p?.category_breakdown || {}),
+                      ...Object.keys(b?.category_breakdown || {}),
+                    ])
+                  )
+                    .sort()
+                    .map((cat) => {
+                      const pb = p?.category_breakdown?.[cat];
+                      const bb = b?.category_breakdown?.[cat];
+                      return (
+                        <tr key={cat}>
+                          <td className="py-2 pr-4 font-sans text-white">{cat}</td>
+                          <td className="py-2 pr-4">
+                            {bb ? `${bb.passed} / ${bb.total}` : 'N/A'}
+                          </td>
+                          <td className="py-2 pr-4 text-rose-300">{fmtPct(bb?.pass_rate)}</td>
+                          <td className="py-2 pr-4">
+                            {pb ? `${pb.passed} / ${pb.total}` : 'N/A'}
+                          </td>
+                          <td className="py-2 text-emerald-300">{fmtPct(pb?.pass_rate)}</td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
             </div>
           )}
 
@@ -343,7 +439,9 @@ export default function EvaluationView({
           <p className="text-sm text-slate-400">Loading run details...</p>
         ) : rows.length === 0 ? (
           <p className="text-sm text-slate-400">
-            {latestRun
+            {isEphemeralRun
+              ? 'Case-level rows are not persisted for isolated public demo runs. Use the Category Breakdown and summary metrics above, or sign in as an administrator to inspect persisted case rows.'
+              : latestRun
               ? 'No evaluation rows match the current filters.'
               : 'Run an evaluation suite to inspect detailed benchmark results.'}
           </p>
